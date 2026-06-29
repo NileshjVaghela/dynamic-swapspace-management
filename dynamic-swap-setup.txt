@@ -1,0 +1,110 @@
+Dynamic Swap Management - Setup Documentation
+================================================
+Date: 28 June 2026
+
+PURPOSE:
+Automatically creates a 2GB swap file when swap usage is high,
+and removes it when usage drops — preventing out-of-memory situations
+without permanently consuming disk space.
+
+FILES:
+------
+1. Script:  /usr/local/bin/dynamic-swap.sh
+2. Service: /etc/systemd/system/dynamic-swap.service
+3. Timer:   /etc/systemd/system/dynamic-swap.timer
+4. Swap dir: /var/swap/
+
+HOW IT WORKS:
+-------------
+- Timer runs every 60 seconds
+- Checks current swap usage percentage
+- If swap >= 90% used → creates /var/swap/swapfile-N (2GB), activates it
+- If swap <= 30% used → removes the last dynamic swap file
+- Multiple files can be created if swap keeps filling (swapfile-1, swapfile-2, etc.)
+- Actions are logged to syslog
+
+SCRIPT (/usr/local/bin/dynamic-swap.sh):
+-----------------------------------------
+#!/bin/bash
+# Dynamic swap: creates a 2GB swapfile if swap usage exceeds 90%
+# Removes extra swap files when usage drops below 30%
+
+SWAP_DIR="/var/swap"
+SWAP_SIZE="2G"
+THRESHOLD_HIGH=90
+THRESHOLD_LOW=30
+
+mkdir -p "$SWAP_DIR"
+
+# Get current swap usage percentage
+SWAP_TOTAL=$(free | awk '/Swap:/{print $2}')
+SWAP_USED=$(free | awk '/Swap:/{print $3}')
+
+if [ "$SWAP_TOTAL" -eq 0 ]; then
+    SWAP_PCT=100
+else
+    SWAP_PCT=$((SWAP_USED * 100 / SWAP_TOTAL))
+fi
+
+# Count existing dynamic swap files
+DYNAMIC_COUNT=$(ls "$SWAP_DIR"/swapfile-* 2>/dev/null | wc -l)
+
+if [ "$SWAP_PCT" -ge "$THRESHOLD_HIGH" ]; then
+    # Create a new swap file
+    NEXT=$((DYNAMIC_COUNT + 1))
+    SWAPFILE="$SWAP_DIR/swapfile-$NEXT"
+    if [ ! -f "$SWAPFILE" ]; then
+        fallocate -l "$SWAP_SIZE" "$SWAPFILE"
+        chmod 600 "$SWAPFILE"
+        mkswap "$SWAPFILE" >/dev/null 2>&1
+        swapon "$SWAPFILE"
+        logger "dynamic-swap: created and enabled $SWAPFILE (swap was ${SWAP_PCT}% full)"
+    fi
+elif [ "$SWAP_PCT" -le "$THRESHOLD_LOW" ] && [ "$DYNAMIC_COUNT" -gt 0 ]; then
+    # Remove the last dynamic swap file
+    LAST="$SWAP_DIR/swapfile-$DYNAMIC_COUNT"
+    if [ -f "$LAST" ]; then
+        swapoff "$LAST" 2>/dev/null
+        rm -f "$LAST"
+        logger "dynamic-swap: removed $LAST (swap was ${SWAP_PCT}% full)"
+    fi
+fi
+
+SERVICE (/etc/systemd/system/dynamic-swap.service):
+----------------------------------------------------
+[Unit]
+Description=Dynamic Swap Management
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/dynamic-swap.sh
+
+TIMER (/etc/systemd/system/dynamic-swap.timer):
+-------------------------------------------------
+[Unit]
+Description=Check swap usage every minute
+
+[Timer]
+OnBootSec=60
+OnUnitActiveSec=60
+
+[Install]
+WantedBy=timers.target
+
+MANAGEMENT COMMANDS:
+--------------------
+Check timer status:     sudo systemctl status dynamic-swap.timer
+View logs:              journalctl -t dynamic-swap
+Run manually:           sudo /usr/local/bin/dynamic-swap.sh
+Stop timer:             sudo systemctl stop dynamic-swap.timer
+Disable permanently:    sudo systemctl disable dynamic-swap.timer
+Re-enable:              sudo systemctl enable --now dynamic-swap.timer
+List dynamic swaps:     ls -lh /var/swap/
+
+CUSTOMIZATION:
+--------------
+Edit /usr/local/bin/dynamic-swap.sh to change:
+- SWAP_SIZE="2G"       → size of each dynamic swap file
+- THRESHOLD_HIGH=90    → % at which new swap is created
+- THRESHOLD_LOW=30     → % at which dynamic swap is removed
+- SWAP_DIR="/var/swap" → where swap files are stored
